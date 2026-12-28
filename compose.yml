@@ -1,0 +1,17 @@
+# Room Sketch behind the shared Caddy proxy, which reaches it as room-sketch:3000 on the `web` network.
+# No published ports, on purpose: the server trusts the proxy's X-Forwarded-* headers.
+services:
+  room-sketch:
+    build: .
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["data:/data"] # accounts and projects: data/room-sketch.db (SQLite)
+    networks: [web]
+volumes:
+  data:
+networks:
+  web:
+    external: true
