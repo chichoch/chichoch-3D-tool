@@ -4,11 +4,14 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node test.mjs",
-    "serve": "python3 -m http.server 8123 -d dist"
+    "test": "node test.mjs && node test-server.mjs",
+    "serve": "PORT=8123 node server.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
     "three": "^0.188.0"
+  },
+  "engines": {
+    "node": ">=24"
   }
 }

@@ -6,7 +6,7 @@ import { area, ceiling, wallProfile, profileAt } from './geometry.js';
 // re-emitted with a project embedded as the shareable standalone file.
 const SRC = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 const MARK = '<script id="project-data" type="application/json">';
-const KEY = 'room-sketch.v1';
+const KEY = 'room-sketch.v1', LAST = 'room-sketch.last';
 const M = 0.01; // cm -> three.js metres
 const ACCENT = '#c2562d';
 
@@ -17,6 +17,9 @@ const esc = s => String(s).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const fmt = cm => (cm / 100).toFixed(2) + ' m';
 const r1 = v => Math.round(v * 10) / 10;
+const forget = k => { try { localStorage.removeItem(k); } catch { /* storage unavailable: nothing to forget */ } };
+const stored = k => { try { return localStorage.getItem(k); } catch { return null; } }; // storage can be unavailable
+const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 
 const panel = $('#panel'), planEl = $('#plan'), svg = $('#svg'), viewEl = $('#view'), canvas = $('#gl');
 
@@ -25,6 +28,7 @@ const panel = $('#panel'), planEl = $('#plan'), svg = $('#svg'), viewEl = $('#vi
 // (its finish, optional slanted ceiling and openings), so inserting/removing corners keeps walls intact.
 let P, sel = null, viewing = false, showDims = true;
 const images = {}; // uploaded texture id -> loaded <img>
+function setViewing(v) { viewing = v; document.body.classList.toggle('viewing', v); dirty = true; }
 
 const fin = (color, tex = '', color2 = '#ffffff', scale = 50) => ({ color, tex, color2, scale });
 const corner = (x, y) => ({ x, y, fin: fin('#ece7dc'), slope: null, openings: [] });
@@ -119,6 +123,11 @@ function undo(d) {
 function changed() {
   dirty = true;
   $('#undo').disabled = hi <= 0; $('#redo').disabled = hi >= hist.length - 1;
+  if (quiet) return;
+  if (cloud) { // lives on the server: saved there, the local draft stays untouched
+    if (cloud.role !== 'view') { unsaved = true; status('Saving…'); clearTimeout(saveT); saveT = setTimeout(save, 800); }
+    return;
+  }
   if (embedded) return; // a shared file never overwrites the viewer's own saved project
   clearTimeout(saveT);
   saveT = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch { /* quota: Save project still works */ } }, 400);
@@ -705,6 +714,7 @@ function serialize() { // drop uploaded images no surface uses any more
   const used = JSON.stringify(P.rooms);
   return { ...P, textures: Object.fromEntries(Object.entries(P.textures).filter(([id]) => used.includes(`"u:${id}"`))) };
 }
+const blank = () => ({ name: 'My house', rooms: [newRoom('Room 1', [[0, 0], [400, 0], [400, 300], [0, 300]])] });
 function download(name, text, type) {
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type })), download: name });
   document.body.append(a); a.click(); a.remove();
@@ -723,8 +733,155 @@ async function openFile(file) {
       const i = t.indexOf(MARK); if (i < 0) throw 0;
       t = t.slice(i + MARK.length, t.indexOf('</script>', i));
     }
-    await load(JSON.parse(t));
-  } catch { alert('Could not open that file. Choose a project .json or a shareable .html made with this tool.'); }
+    await fresh(JSON.parse(t));
+  } catch (e) { alert(e?.status ? e.message : 'Could not open that file. Choose a project .json or a shareable .html made with this tool.'); }
+}
+
+// ───────────────────────── account & sync ─────────────────────────
+// Optional. Needs server.mjs; opened as a file or from plain static hosting, /api/me fails and all of this stays hidden.
+// The open project is either the local draft (localStorage) or one kept on the server: `cloud` = { id, key, rev, role, keys }.
+// Own projects open at #p=<id> (needs the session cookie), share links are #p=<id>.<key>. The key travels in the
+// fragment and a request header, never in a URL the server or a proxy would log.
+let server = false, user = null, cloud = null, quiet = false, unsaved = false, saving = false, inflight = Promise.resolve();
+const dlg = $('#dlg'), loginDlg = $('#login');
+const status = t => $('#sync').textContent = t;
+const linkOf = s => /^#p=([\w-]+)(?:\.([\w-]+))?$/.exec(s || '')?.slice(1);
+
+async function api(method, path, body, key = cloud?.key) {
+  let r;
+  try { r = await fetch('/api/' + path, { method, headers: { ...(body && { 'Content-Type': 'application/json' }), ...(key && { 'X-Share-Key': key }) }, body: body && JSON.stringify(body) }); }
+  catch { throw new Error('No connection to the server. Check your network and try again.'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(j.error || (r.status === 413 ? 'That project is too large to save online. Use smaller or fewer images.' : 'Something went wrong. Try again.')), j, { status: r.status });
+  return j;
+}
+
+function attach(c) { // call after loading: c describes the server project now open, null means the local draft
+  cloud = c; unsaved = false; clearTimeout(saveT);
+  if (c || location.hash) history.replaceState(null, '', c ? '#p=' + c.id + (c.key ? '.' + c.key : '') : location.pathname + location.search);
+  if (c?.role === 'owner') try { localStorage.setItem(LAST, '#p=' + c.id); } catch { /* next visit starts on the local draft */ }
+  setViewing(c?.role === 'view');
+  document.title = c ? P.name + ' – Room Sketch' : 'Room Sketch';
+  status(!c ? '' : c.role === 'view' ? 'View only' : 'Saved');
+  account();
+}
+function account() { // header follows the sign-in state and what is open
+  for (const b of [$('#acct'), $('[data-m=acct]')]) { b.hidden = !server; b.textContent = user ? 'My projects' : 'Sign in'; } // header on desktop, File menu on phones
+  $('[data-m=link]').hidden = !server || !!cloud && cloud.role !== 'owner';
+}
+
+// Saves run one at a time. The server refuses a save based on an outdated revision (409) instead of overwriting.
+const save = () => inflight = inflight.then(push);
+const flush = () => { clearTimeout(saveT); return save(); };
+async function push() {
+  const c = cloud; let failed = false;
+  if (!c || !unsaved) return;
+  unsaved = false; saving = true;
+  try { c.rev = (await api('PUT', 'projects/' + c.id, { rev: c.rev, data: serialize() }, c.key)).rev; }
+  catch (e) {
+    saving = false;
+    if (cloud !== c) return;
+    if (e.status === 409) {
+      if (confirm('This project was changed somewhere else in the meantime.\n\nOK: load that newer version (your latest changes here are dropped)\nCancel: keep this version and overwrite the other')) return void openCloud(c.id, c.key).catch(e => alert(e.message));
+      c.rev = e.rev; unsaved = true;
+    } else if (e.status && e.status < 500 && e.status !== 429) return status(e.status === 413 ? 'Not saved: too large' : 'Not saved: no access'); // File → Save project still works
+    else failed = unsaved = true;
+  }
+  saving = false;
+  if (cloud !== c) return;
+  if (unsaved) { clearTimeout(saveT); saveT = setTimeout(save, failed ? 5000 : 300); }
+  status(failed ? 'Not saved, retrying…' : unsaved ? 'Saving…' : 'Saved');
+}
+addEventListener('beforeunload', e => { if (unsaved || saving) e.preventDefault(); });
+
+async function loadQuiet(p) { quiet = true; try { await load(p); } finally { quiet = false; } } // load without saving it back
+async function openCloud(id, key) {
+  await flush();
+  const { data, ...c } = await api('GET', 'projects/' + id, null, key || '');
+  await loadQuiet(data);
+  attach({ id, key, ...c });
+}
+const draft = () => { try { return JSON.parse(stored(KEY)); } catch { return null; } };
+async function fresh(p) { // New project / opened file: a new project in the account when signed in, otherwise it replaces the local draft
+  if (user) return openCloud((await api('POST', 'projects', { data: normalize(p) })).id);
+  await flush(); attach(null); await load(p);
+}
+async function toAccount() { // put the open project (local draft, opened share link) into the signed-in account
+  const c = await api('POST', 'projects', { data: serialize() });
+  if (!cloud && !embedded) forget(KEY); // moved, not copied
+  attach(c);
+}
+
+// Coming back to the tab: pick up changes made on another device or by someone with the edit link.
+document.addEventListener('visibilitychange', async () => {
+  const c = cloud;
+  if (document.hidden || !c || unsaved || saving) return;
+  try {
+    const r = await api('GET', `projects/${c.id}?rev=${c.rev}`, null, c.key || '');
+    if (!r.data || cloud !== c || unsaved) return;
+    await loadQuiet(r.data); c.rev = r.rev; pv.fit = camFit = true; // keep the current view
+  } catch { /* offline or access gone: the next save says so */ }
+});
+addEventListener('hashchange', () => { const l = linkOf(location.hash); if (l) openCloud(...l).catch(e => alert(e.message)); }); // a link pasted into the open tab
+
+// dialogs
+document.addEventListener('click', e => e.target.closest('[data-close]')?.closest('dialog').close());
+function dialog(...kids) {
+  dlg.replaceChildren(...kids, el('div', { className: 'btns' }, el('button', { textContent: 'Close', onclick: () => dlg.close() })));
+  if (!dlg.open) dlg.showModal();
+}
+const guard = fn => async () => { try { await fn(); } catch (e) { alert(e.message); } };
+const showLogin = () => { loginDlg.querySelector('.err').textContent = ''; loginDlg.showModal(); };
+loginDlg.addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    user = (await api('POST', e.submitter?.value === 'signup' ? 'signup' : 'login', Object.fromEntries(new FormData(e.target)))).name;
+    e.target.reset(); loginDlg.close(); account(); projectsDialog();
+  } catch (err) { loginDlg.querySelector('.err').textContent = err.message; }
+});
+
+async function projectsDialog() {
+  let list;
+  try { list = await api('GET', 'projects'); }
+  catch (e) { if (e.status !== 401) return alert(e.message); user = null; account(); return showLogin(); } // session ran out
+  const own = cloud?.role === 'owner';
+  dialog(el('h2', { textContent: 'My projects' }),
+    el('p', { className: 'hint', textContent: list.length ? 'Kept in your account. Open them on any device by signing in.' : 'Nothing in your account yet.' }),
+    ...list.map(p => el('div', { className: 'line' },
+      el('button', { textContent: p.name + (own && cloud.id === p.id ? ' (open)' : ''), title: 'Open · last changed ' + new Date(p.updated).toLocaleString(), onclick: guard(async () => { await openCloud(p.id); dlg.close(); }) }),
+      el('button', { className: 'danger', textContent: 'Delete', onclick: guard(async () => {
+        if (!confirm(`Delete “${p.name}” for good? Links you shared to it stop working.`)) return;
+        await api('DELETE', 'projects/' + p.id);
+        if (cloud?.id === p.id) { forget(LAST); attach(null); await load(draft() || demo()); }
+        projectsDialog();
+      }) }))),
+    el('div', { className: 'btns' },
+      own ? '' : el('button', { className: 'primary', textContent: cloud ? 'Save a copy of the open project here' : 'Move the open project to my account', onclick: guard(async () => { await toAccount(); projectsDialog(); }) }),
+      el('button', { textContent: 'New project', onclick: guard(async () => { await fresh(blank()); dlg.close(); }) })),
+    el('p', { className: 'meta' }, `Signed in as ${user} · `, el('button', { className: 'back', textContent: 'Sign out', onclick: guard(async () => {
+      await flush(); await api('POST', 'logout');
+      forget(LAST);
+      location.replace(location.pathname);
+    }) })));
+}
+
+async function share() {
+  if (!user) return showLogin();
+  if (cloud?.role !== 'owner') await toAccount();
+  const c = cloud;
+  const row = (label, key) => {
+    const inp = el('input', { readOnly: true, value: `${location.origin}${location.pathname}#p=${c.id}.${key}`, onfocus: () => inp.select() });
+    return el('label', {}, label, el('span', { className: 'line' }, inp, el('button', { textContent: 'Copy', onclick: async e => {
+      try { await navigator.clipboard.writeText(inp.value); e.target.textContent = 'Copied'; } catch { inp.select(); } // no clipboard access: selected, ready for Ctrl/Cmd+C
+    } })));
+  };
+  dialog(el('h2', { textContent: `Share “${P.name}”` }),
+    el('p', { className: 'hint', textContent: 'Anyone who has a link can open this project. They do not need an account.' }),
+    row('Link to view', c.keys.view), row('Link to view and edit', c.keys.edit),
+    el('p', { className: 'hint', textContent: 'To stop sharing, make new links: the old ones stop working for everyone.' }),
+    el('button', { className: 'danger', textContent: 'Make new links', onclick: guard(async () => {
+      if (confirm('The current links stop working for everyone you sent them to. Continue?')) { c.keys = await api('POST', `projects/${c.id}/keys`); share(); }
+    }) }));
 }
 
 // ───────────────────────── toolbar ─────────────────────────
@@ -740,10 +897,12 @@ $('header').addEventListener('click', e => {
   if (b.id === 'undo') undo(-1);
   if (b.id === 'redo') undo(1);
   if (b.id === 'dims') { showDims = !showDims; dirty = true; }
-  if (b.id === 'edit') { viewing = false; document.body.classList.remove('viewing'); dirty = true; }
+  if (b.id === 'edit') setViewing(false);
+  if (b.id === 'acct' || b.dataset.m === 'acct') user ? projectsDialog() : showLogin();
   const m = b.dataset.m;
   if (m) $('#menu').open = false;
-  if (m === 'new' && confirm('Start a new, empty project? The current one will be replaced — save it first if you want to keep it.')) load({ name: 'My house', rooms: [newRoom('Room 1', [[0, 0], [400, 0], [400, 300], [0, 300]])] });
+  if (m === 'new' && (user || confirm('Start a new, empty project? The current one will be replaced — save it first if you want to keep it.'))) guard(() => fresh(blank()))();
+  if (m === 'link') guard(share)();
   if (m === 'open') chooseFile('.json,.html,application/json,text/html', openFile);
   if (m === 'save') download(slug() + '.json', JSON.stringify(serialize()), 'application/json');
   if (m === 'share') download(slug() + '.html', shareHTML(), 'text/html');
@@ -751,7 +910,7 @@ $('header').addEventListener('click', e => {
   modeButtons();
 });
 addEventListener('keydown', e => {
-  if (e.target.closest('input,select,textarea')) return;
+  if (e.target.closest('input,select,textarea,dialog')) return;
   const k = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); return undo(e.shiftKey ? 1 : -1); }
   if ((k === 'delete' || k === 'backspace') && !viewing) return del();
@@ -765,12 +924,18 @@ addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
 let embedded = null;
 try { embedded = JSON.parse($('#project-data').textContent); } catch { /* damaged share file: fall through */ }
 (async () => {
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(KEY)); } catch { /* storage unavailable */ }
-  viewing = !!embedded;
-  document.body.classList.toggle('viewing', viewing);
-  try { await load(embedded || saved || demo()); } catch { embedded = null; viewing = false; document.body.classList.remove('viewing'); await load(demo()); }
+  setViewing(!!embedded);
+  const online = !embedded && location.protocol.startsWith('http');
+  // A link in the address bar wins; otherwise reopen the account project this browser had open last.
+  const link = online && (linkOf(location.hash) || linkOf(stored(LAST)));
+  let open = false;
+  if (link) try { await openCloud(...link); open = true; } catch (e) {
+    if (location.hash) { alert(e.message); history.replaceState(null, '', location.pathname + location.search); }
+    if (e.status) forget(LAST);
+  }
+  if (!open) try { await load(embedded || draft() || demo()); } catch { embedded = null; setViewing(false); await load(demo()); }
   if (viewing) document.title = P.name + ' – Room Sketch';
   modeButtons(); resize(); requestAnimationFrame(frame);
+  if (online) api('GET', 'me').then(r => { server = true; user = r.name; account(); }, () => { /* no server: local-only tool */ });
   if (new URLSearchParams(location.search).has('debug')) window.__rs = { get P() { return P; }, get sel() { return sel; }, select, shareHTML, serialize, load, camera, setMode, walk };
 })();
